@@ -1,0 +1,211 @@
+use serde_json::{json, Value};
+use std::{
+    collections::HashMap,
+    io::{BufRead, Read, Write},
+    net::{Ipv4Addr, SocketAddr, TcpStream},
+    time::Duration,
+};
+use tiny_http::{Header, Method, Response, Server};
+
+const LISTEN: &str = "127.0.0.1:1001";
+const MAX_BODY: usize = 2 * 1024 * 1024;
+
+#[derive(serde::Deserialize)]
+struct Endpoint {
+    port: u16,
+    token: String,
+}
+
+fn main() {
+    println!("IDM2MDM Bridge 0.1.0 — listening on {LISTEN}");
+    let server = match Server::http(LISTEN) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("Cannot listen on {LISTEN}: {e}");
+            eprintln!("Close IDM's local integration server if it is using port 1001.");
+            std::process::exit(1);
+        }
+    };
+
+    for mut request in server.incoming_requests() {
+        let method = request.method().clone();
+        let path = request.url().to_owned();
+
+        if method == Method::Options {
+            let _ = request.respond(cors_response(String::new()));
+            continue;
+        }
+
+        if method != Method::Post || !path.starts_with("/client/") {
+            let _ = request.respond(cors_response("unsupported endpoint".into()).with_status_code(404));
+            continue;
+        }
+
+        let mut body = Vec::new();
+        let read_result = request.as_reader().take((MAX_BODY + 1) as u64).read_to_end(&mut body);
+        let response = match read_result {
+            Ok(_) if body.len() > MAX_BODY => "request too large".to_owned(),
+            Ok(_) => match parse_idm_message(&body) {
+                Ok(message) => match forward_to_mdm(&message) {
+                    Ok(()) => message.ack,
+                    Err(e) => {
+                        eprintln!("MDM forwarding failed: {e}");
+                        format!("MSG#{}#13#1#{}:0;", message.sequence, message.sequence)
+                    }
+                },
+                Err(e) => {
+                    eprintln!("IDM protocol parse failed: {e}");
+                    "ERR#invalid-message".to_owned()
+                }
+            },
+            Err(e) => format!("ERR#read-body:{e}"),
+        };
+        let _ = request.respond(cors_response(response));
+    }
+}
+
+fn cors_response(body: String) -> Response<std::io::Cursor<Vec<u8>>> {
+    let mut response = Response::from_string(body);
+    for (name, value) in [
+        ("Access-Control-Allow-Origin", "*"),
+        ("Access-Control-Allow-Methods", "POST, OPTIONS"),
+        ("Access-Control-Allow-Headers", "Content-Type"),
+        ("Access-Control-Allow-Private-Network", "true"),
+        ("Cache-Control", "no-store"),
+    ] {
+        if let Ok(h) = Header::from_bytes(name, value) {
+            response.add_header(h);
+        }
+    }
+    response
+}
+
+struct IdmMessage {
+    sequence: String,
+    fields: HashMap<u32, String>,
+    ack: String,
+}
+
+fn parse_idm_message(body: &[u8]) -> Result<IdmMessage, String> {
+    let text = std::str::from_utf8(body).map_err(|e| format!("body is not UTF-8: {e}"))?;
+    let (prefix, payload) = text.split_once(',').ok_or("missing IDM field separator")?;
+    if !prefix.starts_with("MSG#") {
+        return Err("missing MSG header".into());
+    }
+    let sequence = prefix.split('#').nth(1).ok_or("missing sequence")?.to_owned();
+    if sequence.is_empty() || !sequence.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("invalid sequence".into());
+    }
+
+    let fields = parse_length_fields(payload.as_bytes())?;
+    let ack = format!("MSG#{sequence}#13#1#{sequence}:3;");
+    Ok(IdmMessage { sequence, fields, ack })
+}
+
+// IDM's field values are byte-length-prefixed: key=byte_count:value.
+// Reading by byte count (rather than splitting on commas) keeps URLs, headers and names intact.
+fn parse_length_fields(input: &[u8]) -> Result<HashMap<u32, String>, String> {
+    let mut out = HashMap::new();
+    let mut pos = 0;
+    while pos < input.len() {
+        while pos < input.len() && matches!(input[pos], b',' | b';' | b'\r' | b'\n' | b' ') {
+            pos += 1;
+        }
+        if pos >= input.len() { break; }
+
+        let eq = input[pos..].iter().position(|b| *b == b'=').ok_or("field has no '='")? + pos;
+        let key = std::str::from_utf8(&input[pos..eq]).map_err(|_| "invalid field key")?
+            .parse::<u32>().map_err(|_| "invalid field key")?;
+        let colon = input[eq + 1..].iter().position(|b| *b == b':').ok_or("field has no ':'")? + eq + 1;
+        let len = std::str::from_utf8(&input[eq + 1..colon]).map_err(|_| "invalid field length")?
+            .parse::<usize>().map_err(|_| "invalid field length")?;
+        let start = colon + 1;
+        let end = start.checked_add(len).ok_or("field length overflow")?;
+        if end > input.len() { return Err("field exceeds message".into()); }
+        let value = std::str::from_utf8(&input[start..end]).map_err(|_| "field value is not UTF-8")?;
+        out.insert(key, value.to_owned());
+        pos = end;
+        if pos < input.len() && !matches!(input[pos], b',' | b';' | b'\r' | b'\n') {
+            return Err("invalid field delimiter".into());
+        }
+    }
+    Ok(out)
+}
+
+fn forward_to_mdm(message: &IdmMessage) -> Result<(), String> {
+    let appdata = std::env::var_os("APPDATA").ok_or("APPDATA is not set")?;
+    let endpoint_path = std::path::PathBuf::from(appdata)
+        .join("misterdownloadmanager")
+        .join("ipc.json");
+    let endpoint_bytes = std::fs::read(&endpoint_path)
+        .map_err(|e| format!("MDM is not running or ipc.json is unavailable: {e}"))?;
+    let endpoint: Endpoint = serde_json::from_slice(&endpoint_bytes)
+        .map_err(|e| format!("invalid MDM ipc.json: {e}"))?;
+
+    let url = field(message, 6).ok_or("IDM message has no URL (field 6)")?;
+    if !(url.starts_with("http://") || url.starts_with("https://") || url.starts_with("magnet:")) {
+        return Err("unsupported URL scheme".into());
+    }
+    let name = field(message, 100).filter(|s| !s.is_empty());
+    let referer = field(message, 7).filter(|s| !s.is_empty());
+    let headers = field(message, 11).unwrap_or_default();
+    let parsed_headers = parse_headers(&headers);
+
+    let referer = parsed_headers.get("referer").cloned().or(referer);
+    let origin = parsed_headers.get("origin").cloned();
+    let cookies = parsed_headers.get("cookie").cloned();
+    let user_agent = parsed_headers.get("user-agent").cloned();
+    let size = field(message, 8).and_then(|s| s.parse::<u64>().ok());
+
+    let mut command = json!({
+        "url": url,
+        "name": name,
+        "referer": referer,
+        "origin": origin,
+        "cookies": cookies,
+        "user_agent": user_agent,
+        "size": size,
+        "silent": true
+    });
+    if let Some(ext) = field(message, 4) {
+        command["mime"] = Value::String(ext);
+    }
+
+    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, endpoint.port));
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2))
+        .map_err(|e| format!("cannot connect to MDM IPC: {e}"))?;
+    stream.set_read_timeout(Some(Duration::from_secs(3))).ok();
+    let mut envelope = json!({"token": endpoint.token});
+    if let (Some(dst), Some(src)) = (envelope.as_object_mut(), command.as_object()) {
+        for (key, value) in src {
+            if !value.is_null() { dst.insert(key.clone(), value.clone()); }
+        }
+    }
+    let mut line = serde_json::to_vec(&envelope).map_err(|e| e.to_string())?;
+    line.push(b'\n');
+    stream.write_all(&line).map_err(|e| e.to_string())?;
+    let mut answer = String::new();
+    std::io::BufReader::new(stream).read_line(&mut answer).map_err(|e| e.to_string())?;
+    if answer.trim() == "ok" {
+        Ok(())
+    } else {
+        Err(format!("MDM rejected the task: {}", answer.trim()))
+    }
+}
+
+fn field(message: &IdmMessage, id: u32) -> Option<String> {
+    message.fields.get(&id).cloned()
+}
+
+fn parse_headers(raw: &str) -> HashMap<String, String> {
+    let mut headers = HashMap::new();
+    for line in raw.lines() {
+        if let Some((name, value)) = line.split_once(':') {
+            let key = name.trim().to_ascii_lowercase();
+            if !key.is_empty() {
+                headers.insert(key, value.trim().to_owned());
+            }
+        }
+    }
+    headers
+}
