@@ -1,0 +1,70 @@
+name: Build Windows ARM64
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "src/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/build.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows-arm64:
+    name: windows-arm64
+    runs-on: windows-11-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain if needed
+        shell: pwsh
+        run: |
+          if (-not (Get-Command rustup -ErrorAction SilentlyContinue)) {
+            $url = "https://static.rust-lang.org/rustup/dist/aarch64-pc-windows-msvc/rustup-init.exe"
+            $exe = "$env:RUNNER_TEMP\rustup-init.exe"
+            Invoke-WebRequest $url -OutFile $exe
+            $want = (Invoke-WebRequest "$url.sha256").Content.Split()[0]
+            if ((Get-FileHash $exe -Algorithm SHA256).Hash -ne $want) {
+              throw "rustup-init checksum mismatch"
+            }
+            & $exe -y --default-toolchain none --profile minimal
+            if ($LASTEXITCODE) { throw "rustup-init failed" }
+            "$env:USERPROFILE\.cargo\bin" >> $env:GITHUB_PATH
+          }
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add aarch64-pc-windows-msvc
+
+      - name: Test
+        run: cargo test --locked --target aarch64-pc-windows-msvc
+
+      - name: Build native ARM64 executable
+        run: cargo build --locked --release --target aarch64-pc-windows-msvc
+
+      - name: Verify PE architecture
+        shell: pwsh
+        run: |
+          $exe = "target/aarch64-pc-windows-msvc/release/idm2mdm-bridge.exe"
+          if (-not (Test-Path $exe)) { throw "Executable not found" }
+          $bytes = [IO.File]::ReadAllBytes($exe)
+          if ($bytes.Length -lt 512 -or $bytes[0] -ne 0x4D -or $bytes[1] -ne 0x5A) {
+            throw "Not a valid PE executable"
+          }
+          $pe = [BitConverter]::ToInt32($bytes, 0x3C)
+          $machine = [BitConverter]::ToUInt16($bytes, $pe + 4)
+          if ($machine -ne 0xAA64) { throw ("Expected ARM64 PE (0xAA64), got 0x{0:X4}" -f $machine) }
+          Get-Item $exe | Select-Object Name, Length
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: IDM2MDM-Bridge-windows-arm64
+          path: target/aarch64-pc-windows-msvc/release/idm2mdm-bridge.exe
+          if-no-files-found: error
+          retention-days: 30
