@@ -236,7 +236,7 @@ mod tests {
 
     #[test]
     fn parses_common_request_headers() {
-        let raw = "Referer: https://example.test/page\\r\\nUser-Agent: test-agent\\r\\nCookie: a=b";
+        let raw = "Referer: https://example.test/page\r\nUser-Agent: test-agent\r\nCookie: a=b";
         let h = parse_headers(raw);
         assert_eq!(h.get("referer").map(String::as_str), Some("https://example.test/page"));
         assert_eq!(h.get("user-agent").map(String::as_str), Some("test-agent"));
