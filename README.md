@@ -15,6 +15,8 @@ GitHub Actions builds on the native `windows-11-arm` runner. The workflow tests 
 - Windows ARM64.
 - Mister Download Manager 0.5.2 or later, running in the same Windows user session.
 - The bridge binds only to IPv4 loopback at `127.0.0.1:1001`; it is not intended to be exposed to a LAN.
+- On first launch, the bridge registers itself in the current user's Windows Run key and starts quietly in the background. Run `idm2mdm-bridge.exe --uninstall-startup` to remove that startup entry.
+- Runtime diagnostics are written to `%LOCALAPPDATA%\\IDM2MDM-Bridge\\bridge.log`.
 - If another program (including IDM) already owns port 1001, the bridge cannot start until that listener is stopped or the port is changed in both the bridge and scripts.
 
 ## Security
