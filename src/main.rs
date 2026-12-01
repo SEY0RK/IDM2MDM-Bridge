@@ -83,6 +83,7 @@ fn cors_response(body: String) -> Response<std::io::Cursor<Vec<u8>>> {
 struct IdmMessage {
     sequence: String,
     fields: HashMap<u32, String>,
+    size: Option<u64>,
     ack: String,
 }
 
@@ -97,9 +98,10 @@ fn parse_idm_message(body: &[u8]) -> Result<IdmMessage, String> {
         return Err("invalid sequence".into());
     }
 
+    let size = prefix.rsplit_once('#').and_then(|(_, tail)| tail.split(':').nth(7)).and_then(|s| s.parse::<u64>().ok());
     let fields = parse_length_fields(payload.as_bytes())?;
     let ack = format!("MSG#{sequence}#13#1#{sequence}:3;");
-    Ok(IdmMessage { sequence, fields, ack })
+    Ok(IdmMessage { sequence, fields, size, ack })
 }
 
 // IDM's field values are byte-length-prefixed: key=byte_count:value.
@@ -155,7 +157,7 @@ fn forward_to_mdm(message: &IdmMessage) -> Result<(), String> {
     let origin = parsed_headers.get("origin").cloned();
     let cookies = parsed_headers.get("cookie").cloned();
     let user_agent = parsed_headers.get("user-agent").cloned();
-    let size = field(message, 8).and_then(|s| s.parse::<u64>().ok());
+    let size = message.size;
 
     let mut command = json!({
         "url": url,
@@ -167,10 +169,6 @@ fn forward_to_mdm(message: &IdmMessage) -> Result<(), String> {
         "size": size,
         "silent": true
     });
-    if let Some(ext) = field(message, 4) {
-        command["mime"] = Value::String(ext);
-    }
-
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, endpoint.port));
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2))
         .map_err(|e| format!("cannot connect to MDM IPC: {e}"))?;
@@ -208,4 +206,40 @@ fn parse_headers(raw: &str) -> HashMap<String, String> {
         }
     }
     headers
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn encode_field(id: u32, value: &str) -> String {
+        format!("{id}={}:{}", value.as_bytes().len(), value)
+    }
+
+    #[test]
+    fn parses_length_prefixed_fields_with_commas_and_unicode() {
+        let url = "https://example.test/a,b.zip";
+        let name = "中文,文件.zip";
+        let body = format!(
+            "MSG#42#13#1#10241:1042:0:1700000000:0:1:2:12345:0,{},{};",
+            encode_field(6, url),
+            encode_field(100, name),
+        );
+        let msg = parse_idm_message(body.as_bytes()).unwrap();
+        assert_eq!(msg.sequence, "42");
+        assert_eq!(field(&msg, 6).as_deref(), Some(url));
+        assert_eq!(field(&msg, 100).as_deref(), Some(name));
+        assert_eq!(msg.size, Some(12345));
+        assert_eq!(msg.ack, "MSG#42#13#1#42:3;");
+    }
+
+    #[test]
+    fn parses_common_request_headers() {
+        let raw = "Referer: https://example.test/page\\r\\nUser-Agent: test-agent\\r\\nCookie: a=b";
+        let h = parse_headers(raw);
+        assert_eq!(h.get("referer").map(String::as_str), Some("https://example.test/page"));
+        assert_eq!(h.get("user-agent").map(String::as_str), Some("test-agent"));
+        assert_eq!(h.get("cookie").map(String::as_str), Some("a=b"));
+    }
 }
