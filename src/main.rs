@@ -1,7 +1,9 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
     io::{BufRead, Read, Write},
+    process::Command,
     net::{Ipv4Addr, SocketAddr, TcpStream},
     time::Duration,
 };
@@ -17,12 +19,13 @@ struct Endpoint {
 }
 
 fn main() {
-    println!("IDM2MDM Bridge 0.1.0 — listening on {LISTEN}");
+    if std::env::args().any(|a| a == "--uninstall-startup") { uninstall_startup(); return; }
+    if let Err(e) = install_startup() { log(&format!("Startup registration failed: {e}")); }
+    log(&format!("IDM2MDM Bridge 0.1.0 starting; listener {LISTEN}"));
     let server = match Server::http(LISTEN) {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("Cannot listen on {LISTEN}: {e}");
-            eprintln!("Close IDM's local integration server if it is using port 1001.");
+            log(&format!("Cannot listen on {LISTEN}: {e}. Close IDM's local integration server if it owns port 1001."));
             std::process::exit(1);
         }
     };
@@ -49,12 +52,12 @@ fn main() {
                 Ok(message) => match forward_to_mdm(&message) {
                     Ok(()) => message.ack,
                     Err(e) => {
-                        eprintln!("MDM forwarding failed: {e}");
+                        log(&format!("MDM forwarding failed: {e}"));
                         format!("MSG#{}#13#1#{}:0;", message.sequence, message.sequence)
                     }
                 },
                 Err(e) => {
-                    eprintln!("IDM protocol parse failed: {e}");
+                    log(&format!("IDM protocol parse failed: {e}"));
                     "ERR#invalid-message".to_owned()
                 }
             },
@@ -242,4 +245,32 @@ mod tests {
         assert_eq!(h.get("user-agent").map(String::as_str), Some("test-agent"));
         assert_eq!(h.get("cookie").map(String::as_str), Some("a=b"));
     }
+}
+
+fn log(message: &str) {
+    let Some(base) = std::env::var_os("LOCALAPPDATA") else { return; };
+    let dir = std::path::PathBuf::from(base).join("IDM2MDM-Bridge");
+    if std::fs::create_dir_all(&dir).is_err() { return; }
+    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("bridge.log")) {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or_default();
+        let _ = writeln!(file, "[{now}] {message}");
+    }
+}
+
+fn install_startup() -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let command = format!("\"{}\"", exe.display());
+    let status = Command::new("reg.exe").args([
+        "add", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+        "/v", "IDM2MDMBridge", "/t", "REG_SZ", "/d", &command, "/f"
+    ]).status().map_err(|e| e.to_string())?;
+    if status.success() { Ok(()) } else { Err(format!("reg.exe exited with {status}")) }
+}
+
+fn uninstall_startup() {
+    let _ = Command::new("reg.exe").args([
+        "delete", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+        "/v", "IDM2MDMBridge", "/f"
+    ]).status();
+    log("Startup registration removed");
 }
